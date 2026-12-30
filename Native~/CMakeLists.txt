@@ -66,8 +66,31 @@ elseif(UNIX AND NOT APPLE)
     add_executable(FsrHarness test/HarnessVulkan.cpp)
     target_link_libraries(FsrHarness PRIVATE FsrCore ${CMAKE_DL_LIBS} pthread)
 
-    # Optional MIT-licensed FSR 3.1.6 Vulkan upscaler shared library built from AMD FidelityFX SDK 2.4.0 source.
-    # Pass -DFFX_SDK_DIR=<path/to/Kits/FidelityFX> and -DDXC_EXECUTABLE=<path/to/dxc> to build it alongside the plugin.
+    # Linux Vulkan Frame Generation plugin (replaces Unity's Vulkan swapchain when enabled via settings/CLI).
+    add_library(RetooledFrameGeneration SHARED src/FrameGeneration.cpp)
+    target_include_directories(RetooledFrameGeneration PRIVATE src unity fidelityfx ${Vulkan_INCLUDE_DIR})
+    set_target_properties(RetooledFrameGeneration PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME Retooled.FrameGeneration.Native
+        CXX_VISIBILITY_PRESET hidden
+    )
+    target_compile_options(RetooledFrameGeneration PRIVATE -ffunction-sections -fdata-sections)
+    target_link_libraries(RetooledFrameGeneration PRIVATE ${CMAKE_DL_LIBS} pthread)
+    target_link_options(RetooledFrameGeneration PRIVATE
+        -static-libstdc++
+        -Wl,--gc-sections
+        -Wl,--exclude-libs,ALL
+        -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/linux/framegen.version
+        -Wl,-z,defs
+    )
+
+    # Headless Linux Vulkan Frame Generation harness.
+    add_executable(FrameGenHarness test/HarnessFrameGenVulkan.cpp)
+    target_include_directories(FrameGenHarness PRIVATE src fidelityfx ${Vulkan_INCLUDE_DIR})
+    target_link_libraries(FrameGenHarness PRIVATE ${CMAKE_DL_LIBS} pthread)
+
+    # Optional MIT-licensed FSR 3.1.6 Vulkan upscaler + frame generation shared libraries built from
+    # AMD FidelityFX SDK 2.4.0 source. Pass -DFFX_SDK_DIR=<path/to/Kits/FidelityFX> and -DDXC_EXECUTABLE=<path/to/dxc>.
     set(FFX_SDK_DIR "" CACHE PATH "Path to AMD FidelityFX SDK v2.4.0 Kits/FidelityFX directory")
     set(DXC_EXECUTABLE "" CACHE FILEPATH "Path to Linux dxc binary for compiling FSR 3.1.6 HLSL shaders to SPIR-V")
 
@@ -79,6 +102,7 @@ elseif(UNIX AND NOT APPLE)
 
         set(FFX_STAGED_DIR "${CMAKE_CURRENT_BINARY_DIR}/ffx_sdk_staged")
         set(FFX_SHADERS_DIR "${CMAKE_CURRENT_BINARY_DIR}/ffx_fsr3_shaders")
+        set(FFX_FG_SHADERS_DIR "${CMAKE_CURRENT_BINARY_DIR}/ffx_fg_shaders")
 
         # Stage patched SDK sources at configure time so every source path exists for the build graph.
         execute_process(
@@ -156,5 +180,87 @@ elseif(UNIX AND NOT APPLE)
             -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/linux/upscaler.version
             -Wl,-z,defs
         )
+
+        # MIT-licensed FSR 3.1.6 Vulkan Frame Generation + Optical Flow + FrameInterpolationSwapchainVK.
+        if(EXISTS "${FFX_STAGED_DIR}/framegeneration/fsr3/vk/FrameInterpolationSwapchainVK.cpp")
+            set(FFX_FG_SHADER_STAMP "${FFX_FG_SHADERS_DIR}/.stamp")
+            file(GLOB FFX_FG_HLSL_FILES
+                "${FFX_SDK_DIR}/framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_*.hlsl"
+                "${FFX_SDK_DIR}/framegeneration/fsr3/internal/shaders/ffx_opticalflow_*.hlsl"
+            )
+            add_custom_command(
+                OUTPUT "${FFX_FG_SHADER_STAMP}"
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/linux/compile_fg_shaders.py"
+                    --sdk-dir "${FFX_SDK_DIR}"
+                    --dxc "${DXC_EXECUTABLE}"
+                    --out-dir "${FFX_FG_SHADERS_DIR}"
+                COMMAND "${CMAKE_COMMAND}" -E touch "${FFX_FG_SHADER_STAMP}"
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/linux/compile_fg_shaders.py"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/linux/compile_fsr3_shaders.py"
+                        ${FFX_FG_HLSL_FILES}
+                COMMENT "Compiling MIT FSR 3.1.6 Frame Generation + Optical Flow HLSL shaders to SPIR-V"
+            )
+            add_custom_target(Fsr3FgSpirvShaders DEPENDS "${FFX_FG_SHADER_STAMP}")
+
+            add_library(AmdFidelityFxFrameGenVk SHARED
+                "${FFX_STAGED_DIR}/api/internal/ffx_api.cpp"
+                "${FFX_STAGED_DIR}/api/internal/ffx_assert.cpp"
+                "${FFX_STAGED_DIR}/api/internal/ffx_message.cpp"
+                "${FFX_STAGED_DIR}/api/internal/ffx_object_management.cpp"
+                "${FFX_STAGED_DIR}/api/internal/ffx_query_fallback.cpp"
+                "${FFX_STAGED_DIR}/backend/vk/ffx_backends_vk.cpp"
+                "${FFX_STAGED_DIR}/backend/vk/ffx_vk.cpp"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/internal/ffx_frameinterpolation.cpp"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/internal/ffx_frameinterpolation_shaderblobs.cpp"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/internal/ffx_opticalflow.cpp"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/internal/ffx_opticalflow_shaderblobs.cpp"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/internal/ffx_provider_fsr3framegeneration.cpp"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/vk/FrameInterpolationSwapchainVK.cpp"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/vk/FrameInterpolationSwapchainVK_DebugPacing.cpp"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/vk/FrameInterpolationSwapchainVK_Helpers.cpp"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/vk/FrameInterpolationSwapchainVK_UiComposition.cpp"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/vk/ffx_provider_framegenerationswapchain_vk.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/linux/ffx_framegeneration_vk_entry.cpp"
+            )
+            add_dependencies(AmdFidelityFxFrameGenVk Fsr3FgSpirvShaders)
+            target_include_directories(AmdFidelityFxFrameGenVk PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/linux"
+                "${FFX_STAGED_DIR}"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/internal"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/include"
+                "${FFX_STAGED_DIR}/framegeneration/fsr3/vk"
+                "${FFX_FG_SHADERS_DIR}"
+                "${Vulkan_INCLUDE_DIR}"
+            )
+            target_compile_definitions(AmdFidelityFxFrameGenVk PRIVATE
+                FFX_FRAMEGENERATION=1
+                FFX_BACKEND_VK=1
+                VK_NO_PROTOTYPES
+            )
+            target_compile_options(AmdFidelityFxFrameGenVk PRIVATE
+                -include "${CMAKE_CURRENT_SOURCE_DIR}/linux/ffx_fg_linux_compat.h"
+                -ffunction-sections
+                -fdata-sections
+                -Wno-deprecated-declarations
+                -Wno-switch
+                -Wno-unused-variable
+                -Wno-unused-function
+                -Wno-missing-field-initializers
+                -Wno-unknown-warning-option
+            )
+            set_target_properties(AmdFidelityFxFrameGenVk PROPERTIES
+                PREFIX ""
+                OUTPUT_NAME amd_fidelityfx_framegeneration_vk
+                CXX_VISIBILITY_PRESET hidden
+            )
+            target_link_libraries(AmdFidelityFxFrameGenVk PRIVATE ${CMAKE_DL_LIBS} m pthread)
+            target_link_options(AmdFidelityFxFrameGenVk PRIVATE
+                -static-libstdc++
+                -Wl,--gc-sections
+                -Wl,--exclude-libs,ALL
+                -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/linux/upscaler.version
+                -Wl,-z,defs
+            )
+        endif()
     endif()
 endif()

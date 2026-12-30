@@ -95,7 +95,7 @@ if [[ "$BUILD_UPSCALER" -eq 1 ]]; then
                 Kits/FidelityFX/backend/vk \
                 Kits/FidelityFX/upscalers/include \
                 Kits/FidelityFX/upscalers/fsr3 \
-                Kits/FidelityFX/framegeneration/fsr3/include
+                Kits/FidelityFX/framegeneration
         fi
         SDK_DIR="$SDK_REPO/Kits/FidelityFX"
     fi
@@ -122,8 +122,12 @@ cmake --build "$BUILD_DIR"
 
 if [[ "$CONFIG" == "Release" ]] && command -v strip >/dev/null 2>&1; then
     strip --strip-unneeded "$BUILD_DIR/Retooled.FSR.Native.so"
+    strip --strip-unneeded "$BUILD_DIR/Retooled.FrameGeneration.Native.so"
     if [[ -f "$BUILD_DIR/amd_fidelityfx_upscaler_vk.so" ]]; then
         strip --strip-unneeded "$BUILD_DIR/amd_fidelityfx_upscaler_vk.so"
+    fi
+    if [[ -f "$BUILD_DIR/amd_fidelityfx_framegeneration_vk.so" ]]; then
+        strip --strip-unneeded "$BUILD_DIR/amd_fidelityfx_framegeneration_vk.so"
     fi
 fi
 
@@ -147,11 +151,28 @@ if [[ "$RUN_TEST" -eq 1 ]]; then
 
     "$RUN_DIR/FsrHarness" all
     "$MISSING_DIR/FsrHarness" missing
+
+    FG_SO="$BUILD_DIR/amd_fidelityfx_framegeneration_vk.so"
+    if [[ ! -f "$FG_SO" ]]; then
+        FG_SO="$PLUGINS_DIR/amd_fidelityfx_framegeneration_vk.so"
+    fi
+    if [[ -f "$BUILD_DIR/FrameGenHarness" && -f "$FG_SO" ]]; then
+        cp "$BUILD_DIR/FrameGenHarness" "$RUN_DIR/"
+        cp "$BUILD_DIR/Retooled.FrameGeneration.Native.so" "$RUN_DIR/"
+        cp "$FG_SO" "$RUN_DIR/"
+        "$RUN_DIR/FrameGenHarness"
+    fi
 fi
 
 cp "$BUILD_DIR/Retooled.FSR.Native.so" "$PLUGINS_DIR/"
 echo "Copied Retooled.FSR.Native.so to $PLUGINS_DIR"
+cp "$BUILD_DIR/Retooled.FrameGeneration.Native.so" "$PLUGINS_DIR/"
+echo "Copied Retooled.FrameGeneration.Native.so to $PLUGINS_DIR"
 if [[ -f "$BUILD_DIR/amd_fidelityfx_upscaler_vk.so" ]]; then
     cp "$BUILD_DIR/amd_fidelityfx_upscaler_vk.so" "$PLUGINS_DIR/"
     echo "Copied amd_fidelityfx_upscaler_vk.so to $PLUGINS_DIR"
+fi
+if [[ -f "$BUILD_DIR/amd_fidelityfx_framegeneration_vk.so" ]]; then
+    cp "$BUILD_DIR/amd_fidelityfx_framegeneration_vk.so" "$PLUGINS_DIR/"
+    echo "Copied amd_fidelityfx_framegeneration_vk.so to $PLUGINS_DIR"
 fi

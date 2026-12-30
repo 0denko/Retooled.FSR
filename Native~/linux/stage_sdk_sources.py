@@ -42,7 +42,11 @@ def stage_tree(src_root: Path, dst_root: Path) -> None:
         "backend/vk",
         "upscalers/include",
         "upscalers/fsr3",
+        "framegeneration/include",
+        "framegeneration/internal",
         "framegeneration/fsr3/include",
+        "framegeneration/fsr3/internal",
+        "framegeneration/fsr3/vk",
     )
     for rel in subdirs:
         src_dir = src_root / rel
@@ -82,9 +86,59 @@ def patch_fsr3_upscaler(src: Path, dst: Path) -> None:
     write_if_changed(dst, text.replace(old, new, 1))
 
 
-def patch_fsr3_provider(src: Path, dst: Path) -> None:
+def patch_ui64_literals(src: Path, dst: Path) -> None:
+    if not src.is_file():
+        return
     text = src.read_text(encoding="utf-8")
     write_if_changed(dst, text.replace("ui64", "ULL"))
+
+
+def patch_fg_vk_sources(src_dir: Path, dst_dir: Path) -> None:
+    if not src_dir.is_dir():
+        return
+    for src in src_dir.glob("*"):
+        if src.suffix not in (".h", ".hpp", ".cpp"):
+            continue
+        dst = dst_dir / src.name
+        text = src.read_text(encoding="utf-8")
+        # Guard Windows-only headers.
+        text = text.replace("#include <Windows.h>", "#ifdef _WIN32\n#include <Windows.h>\n#endif")
+        text = text.replace("#include <windows.h>", "#ifdef _WIN32\n#include <windows.h>\n#endif")
+        text = text.replace("#include <synchapi.h>", "#ifdef _WIN32\n#include <synchapi.h>\n#endif")
+        # Normalize MSVC backslash include paths (e.g. "..\..\..\backend\vk\ffx_vk.h").
+        lines = []
+        for line in text.splitlines(keepends=True):
+            if line.lstrip().startswith("#include") and "\\" in line:
+                line = line.replace("\\", "/")
+            lines.append(line)
+        text = "".join(lines)
+        # Guard Win32-only VK_EXT_full_screen_exclusive fields and switch cases.
+        old_fields = (
+            "    VkSurfaceFullScreenExclusiveInfoEXT      surfaceFullScreenExclusive;\n"
+            "    VkSurfaceFullScreenExclusiveWin32InfoEXT surfaceFullScreenExclusiveWin32;"
+        )
+        if old_fields in text:
+            text = text.replace(old_fields, "#ifdef VK_USE_PLATFORM_WIN32_KHR\n" + old_fields + "\n#endif", 1)
+        old_cases = (
+            "        case VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT:\n"
+            "            realSwapchainCreateInfo.surfaceFullScreenExclusive       = *reinterpret_cast<const VkSurfaceFullScreenExclusiveInfoEXT*>(pCurrent);\n"
+            "            realSwapchainCreateInfo.surfaceFullScreenExclusive.pNext = const_cast<void*>(realSwapchainCreateInfo.swapchain.pNext);  // because pNext is void* instead of const void* in vulkan header\n"
+            "            realSwapchainCreateInfo.swapchain.pNext                  = &realSwapchainCreateInfo.surfaceFullScreenExclusive;\n"
+            "            break;\n"
+            "        case VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT:\n"
+            "            FFX_USE_PNEXT_AS_IS(surfaceFullScreenExclusiveWin32, VkSurfaceFullScreenExclusiveWin32InfoEXT);\n"
+            "            break;"
+        )
+        if old_cases in text:
+            text = text.replace(old_cases, "#ifdef VK_USE_PLATFORM_WIN32_KHR\n" + old_cases + "\n#endif", 1)
+        # Standard C++ requires reinterpret_cast when converting void* to a function pointer.
+        text = text.replace(
+            "setWaitCallback(static_cast<FfxWaitCallbackFunc>(ptr))",
+            "setWaitCallback(reinterpret_cast<FfxWaitCallbackFunc>(ptr))",
+        )
+        # Replace MSVC ui64 literal suffix with ULL.
+        text = text.replace("ui64", "ULL")
+        write_if_changed(dst, text)
 
 
 def patch_internal_types(src: Path, dst: Path) -> None:
@@ -177,9 +231,23 @@ def main() -> int:
         sdk_dir / "upscalers/fsr3/internal/ffx_fsr3upscaler.cpp",
         out_dir / "upscalers/fsr3/internal/ffx_fsr3upscaler.cpp",
     )
-    patch_fsr3_provider(
+    fi_cpp = sdk_dir / "framegeneration/fsr3/internal/ffx_frameinterpolation.cpp"
+    if fi_cpp.is_file():
+        patch_fsr3_upscaler(
+            fi_cpp,
+            out_dir / "framegeneration/fsr3/internal/ffx_frameinterpolation.cpp",
+        )
+    patch_ui64_literals(
         sdk_dir / "upscalers/fsr3/internal/ffx_provider_fsr3upscale.cpp",
         out_dir / "upscalers/fsr3/internal/ffx_provider_fsr3upscale.cpp",
+    )
+    patch_ui64_literals(
+        sdk_dir / "framegeneration/fsr3/internal/ffx_provider_fsr3framegeneration.cpp",
+        out_dir / "framegeneration/fsr3/internal/ffx_provider_fsr3framegeneration.cpp",
+    )
+    patch_fg_vk_sources(
+        sdk_dir / "framegeneration/fsr3/vk",
+        out_dir / "framegeneration/fsr3/vk",
     )
     return 0
 
