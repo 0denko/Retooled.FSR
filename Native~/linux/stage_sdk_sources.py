@@ -136,6 +136,69 @@ def patch_fg_vk_sources(src_dir: Path, dst_dir: Path) -> None:
             "setWaitCallback(static_cast<FfxWaitCallbackFunc>(ptr))",
             "setWaitCallback(reinterpret_cast<FfxWaitCallbackFunc>(ptr))",
         )
+        # Bound acquireNextRealImage and waitForPresents timeouts on Linux so X11/Wayland
+        # window teardown on exit cannot deadlock the presenter thread forever.
+        old_acquire = "VkResult res = vkAcquireNextImageKHR(device, realSwapchain, UINT64_MAX, acquireSemaphore, VK_NULL_HANDLE, &imageIndex);"
+        if old_acquire in text:
+            text = text.replace(
+                old_acquire,
+                "if (shutdown) return VK_TIMEOUT;\n    VkResult res = vkAcquireNextImageKHR(device, realSwapchain, 100000000ULL, acquireSemaphore, VK_NULL_HANDLE, &imageIndex);",
+                1,
+            )
+        old_wait_presents = (
+            "    bool waitRes = waitForSemaphoreValue(presentInfo.device, presentInfo.gameSemaphore, gameSemaphoreValue, UINT64_MAX, presentInfo.waitCallback);\n"
+            "    waitRes &= waitForSemaphoreValue(presentInfo.device, presentInfo.interpolationSemaphore, interpolationSemaphoreValue, UINT64_MAX, presentInfo.waitCallback);\n"
+            "\n"
+            "    if (framesSentForPresentation > 0)\n"
+            "    {\n"
+            "        waitRes &= waitForSemaphoreValue(presentInfo.device, presentInfo.presentSemaphore, framesSentForPresentation, UINT64_MAX, presentInfo.waitCallback);\n"
+            "    }"
+        )
+        if old_wait_presents in text:
+            text = text.replace(
+                old_wait_presents,
+                "    constexpr uint64_t kShutdownWaitNs = 2000000000ULL;\n"
+                "    bool waitRes = waitForSemaphoreValue(presentInfo.device, presentInfo.gameSemaphore, gameSemaphoreValue, kShutdownWaitNs, presentInfo.waitCallback);\n"
+                "    waitRes &= waitForSemaphoreValue(presentInfo.device, presentInfo.interpolationSemaphore, interpolationSemaphoreValue, kShutdownWaitNs, presentInfo.waitCallback);\n"
+                "\n"
+                "    if (framesSentForPresentation > 0)\n"
+                "    {\n"
+                "        waitRes &= waitForSemaphoreValue(presentInfo.device, presentInfo.presentSemaphore, framesSentForPresentation, kShutdownWaitNs, presentInfo.waitCallback);\n"
+                "    }",
+                1,
+            )
+        text = text.replace(
+            "waitForSemaphoreValue(presenter->device, presenter->presentSemaphore, numFramesSentForPresentation);",
+            "waitForSemaphoreValue(presenter->device, presenter->presentSemaphore, numFramesSentForPresentation, 2000000000ULL);",
+        )
+        # Avoid burning a full CPU core spinning in waitForPerformanceCount during frame pacing.
+        old_spin = (
+            "    do\n"
+            "    {\n"
+            "        QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&currentCount));\n"
+            "    } while (currentCount < targetCount);"
+        )
+        if old_spin in text:
+            text = text.replace(
+                old_spin,
+                "    QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&currentCount));\n"
+                "    while (currentCount < targetCount)\n"
+                "    {\n"
+                "        const int64_t remaining = targetCount - currentCount;\n"
+                "        if (remaining > 500000LL)\n"
+                "        {\n"
+                "            struct timespec ts{};\n"
+                "            ts.tv_nsec = static_cast<long>(remaining > 2000000LL ? 1000000LL : remaining / 2);\n"
+                "            nanosleep(&ts, nullptr);\n"
+                "        }\n"
+                "        else\n"
+                "        {\n"
+                "            std::this_thread::yield();\n"
+                "        }\n"
+                "        QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&currentCount));\n"
+                "    }",
+                1,
+            )
         # Replace MSVC ui64 literal suffix with ULL.
         text = text.replace("ui64", "ULL")
         write_if_changed(dst, text)

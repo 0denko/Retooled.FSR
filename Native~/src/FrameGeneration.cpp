@@ -1709,10 +1709,30 @@ namespace
             proxy.captureBlocked = false;
         VkPresentInfoKHR forwarded = *info;
         forwarded.pSwapchains = &proxy.handle;
-        const auto result = proxy.functions.pOutQueuePresentKHR(queue, &forwarded);
+        VkResult result = proxy.functions.pOutQueuePresentKHR(queue, &forwarded);
         const uint64_t count = proxy.functions.pOutGetLastPresentCountFFXAPI
             ? proxy.functions.pOutGetLastPresentCountFFXAPI(proxy.handle) : 0;
         Trace("present_proxy", proxyIdentity, proxy.presenting.id, count, result);
+#if !defined(_WIN32)
+        // Mesa X11/Wayland WSI frequently reports VK_SUBOPTIMAL_KHR on compositor/overlay transitions
+        // even when the swapchain dimensions haven't changed. Passing it through makes Unity destroy
+        // and rebuild the entire swapchain and FrameGen context every few frames.
+        if (result == VK_SUBOPTIMAL_KHR && physicalDevice && proxy.surface)
+        {
+            static const auto getSurfaceCaps = FromInstance<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+                "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+            VkSurfaceCapabilitiesKHR caps{};
+            if (getSurfaceCaps
+                && getSurfaceCaps(physicalDevice, proxy.surface, &caps) == VK_SUCCESS
+                && caps.currentExtent.width == proxy.extent.width
+                && caps.currentExtent.height == proxy.extent.height)
+            {
+                result = VK_SUCCESS;
+                if (info->pResults)
+                    info->pResults[0] = VK_SUCCESS;
+            }
+        }
+#endif
         if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
             proxy.lastPresented = proxy.presenting.id;
         else
