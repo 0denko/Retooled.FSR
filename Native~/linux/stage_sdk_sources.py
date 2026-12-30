@@ -136,15 +136,75 @@ def patch_fg_vk_sources(src_dir: Path, dst_dir: Path) -> None:
             "setWaitCallback(static_cast<FfxWaitCallbackFunc>(ptr))",
             "setWaitCallback(reinterpret_cast<FfxWaitCallbackFunc>(ptr))",
         )
-        # Bound acquireNextRealImage and waitForPresents timeouts on Linux so X11/Wayland
-        # window teardown on exit cannot deadlock the presenter thread forever.
+        # Loop vkAcquireNextImageKHR with a 100 ms slice while !shutdown so normal UI hitches never
+        # trigger spurious VK_TIMEOUT, while window teardown on exit still wakes within 100 ms.
         old_acquire = "VkResult res = vkAcquireNextImageKHR(device, realSwapchain, UINT64_MAX, acquireSemaphore, VK_NULL_HANDLE, &imageIndex);"
         if old_acquire in text:
             text = text.replace(
                 old_acquire,
-                "if (shutdown) return VK_TIMEOUT;\n    VkResult res = vkAcquireNextImageKHR(device, realSwapchain, 100000000ULL, acquireSemaphore, VK_NULL_HANDLE, &imageIndex);",
+                "VkResult res = VK_TIMEOUT;\n"
+                "    while (!shutdown)\n"
+                "    {\n"
+                "        res = vkAcquireNextImageKHR(device, realSwapchain, 100000000ULL, acquireSemaphore, VK_NULL_HANDLE, &imageIndex);\n"
+                "        if (res != VK_TIMEOUT)\n"
+                "            break;\n"
+                "    }",
                 1,
             )
+        # Upstream AMD bug in copyAndPresent_presenterThread (eComposeOnGameQueue path):
+        # frameRenderedSemaphores[imageIndex] was added to toSignal unconditionally before checking
+        # res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR, poisoning binary semaphores on failed acquire.
+        old_bin_sem = (
+            "                            toWait.add(presenter->compositionSemaphore, frameInfo.presentIndex);  // composition to finish\n"
+            "                            toSignal.add(presenter->frameRenderedSemaphores[imageIndex]);  // frame ready for present. Not a timeline semaphore"
+        )
+        if old_bin_sem in text:
+            text = text.replace(
+                old_bin_sem,
+                "                            toWait.add(presenter->compositionSemaphore, frameInfo.presentIndex);  // composition to finish",
+                1,
+            )
+        old_copy_ok = (
+            "                            if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR)\n"
+            "                            {\n"
+            "                                toWait.add(imageAvailableSemaphore);  // swapchain image to be available"
+        )
+        if old_copy_ok in text:
+            text = text.replace(
+                old_copy_ok,
+                "                            if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR)\n"
+                "                            {\n"
+                "                                toWait.add(imageAvailableSemaphore);  // swapchain image to be available\n"
+                "                                toSignal.add(presenter->frameRenderedSemaphores[imageIndex]);  // frame ready for present. Not a timeline semaphore",
+                1,
+            )
+        # Upstream AMD bug: when pacing entries are dropped, advance replacementBufferSemaphore alongside
+        # presentSemaphore so queuePresent() cannot deadlock waiting for a dropped slot's value.
+        old_drop_advance = (
+            "                    if (presenter->lastPresentSemaphoreValue != entry.numFramesSentForPresentationBase)\n"
+            "                    {\n"
+            "                        presenter->presentQueue.submit(VK_NULL_HANDLE, presenter->presentSemaphore, entry.numFramesSentForPresentationBase);\n"
+            "                        presenter->lastPresentSemaphoreValue = entry.numFramesSentForPresentationBase;\n"
+            "                    }"
+        )
+        if old_drop_advance in text:
+            text = text.replace(
+                old_drop_advance,
+                "                    if (presenter->lastPresentSemaphoreValue != entry.numFramesSentForPresentationBase)\n"
+                "                    {\n"
+                "                        SubmissionSemaphores dropWait;\n"
+                "                        SubmissionSemaphores dropSignal;\n"
+                "                        dropSignal.add(presenter->presentSemaphore, entry.numFramesSentForPresentationBase);\n"
+                "                        dropSignal.add(presenter->replacementBufferSemaphore, entry.numFramesSentForPresentationBase);\n"
+                "                        presenter->presentQueue.submit(VK_NULL_HANDLE, dropWait, dropSignal);\n"
+                "                        presenter->lastPresentSemaphoreValue = entry.numFramesSentForPresentationBase;\n"
+                "                    }",
+            )
+        # Never propagate VK_TIMEOUT into lastPresentResult (invalid VkResult for vkQueuePresentKHR).
+        text = text.replace(
+            "presenter->lastPresentResult.store(res);",
+            "if (res != VK_TIMEOUT) presenter->lastPresentResult.store(res);",
+        )
         old_wait_presents = (
             "    bool waitRes = waitForSemaphoreValue(presentInfo.device, presentInfo.gameSemaphore, gameSemaphoreValue, UINT64_MAX, presentInfo.waitCallback);\n"
             "    waitRes &= waitForSemaphoreValue(presentInfo.device, presentInfo.interpolationSemaphore, interpolationSemaphoreValue, UINT64_MAX, presentInfo.waitCallback);\n"
