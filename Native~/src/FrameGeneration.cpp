@@ -420,11 +420,40 @@ namespace
         const VkAllocationCallbacks* allocator, VkInstance* output)
     {
         auto create = reinterpret_cast<PFN_vkCreateInstance>(nextInstanceProc(VK_NULL_HANDLE, "vkCreateInstance"));
-        const VkResult result = create(info, allocator, output);
+        VkInstanceCreateInfo patchedInfo{};
+        VkApplicationInfo patchedApp{};
+        const VkInstanceCreateInfo* createInfo = info;
+        const uint32_t requestedVersion = info && info->pApplicationInfo
+            ? info->pApplicationInfo->apiVersion : VK_API_VERSION_1_0;
+        if (mode != Mode::Off && api.create && info && requestedVersion < VK_API_VERSION_1_2)
+        {
+            auto enumVer = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+                nextInstanceProc(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+            uint32_t loaderVersion = VK_API_VERSION_1_0;
+            if (enumVer && enumVer(&loaderVersion) == VK_SUCCESS && loaderVersion >= VK_API_VERSION_1_2)
+            {
+                patchedInfo = *info;
+                if (info->pApplicationInfo)
+                    patchedApp = *info->pApplicationInfo;
+                else
+                    patchedApp.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+                patchedApp.apiVersion = VK_API_VERSION_1_2;
+                patchedInfo.pApplicationInfo = &patchedApp;
+                createInfo = &patchedInfo;
+            }
+        }
+
+        VkResult result = create(createInfo, allocator, output);
+        if (result != VK_SUCCESS && createInfo != info)
+        {
+            createInfo = info;
+            result = create(info, allocator, output);
+        }
         if (result == VK_SUCCESS)
         {
             instance = *output;
-            instanceVersion = info->pApplicationInfo ? info->pApplicationInfo->apiVersion : VK_API_VERSION_1_0;
+            instanceVersion = createInfo && createInfo->pApplicationInfo
+                ? createInfo->pApplicationInfo->apiVersion : VK_API_VERSION_1_0;
             nextDeviceProc = FromInstance<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
         }
         return result;

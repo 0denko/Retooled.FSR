@@ -96,6 +96,9 @@ if [[ "$BUILD_UPSCALER" -eq 1 ]]; then
                 Kits/FidelityFX/upscalers/include \
                 Kits/FidelityFX/upscalers/fsr3 \
                 Kits/FidelityFX/framegeneration
+        elif [[ ! -d "$SDK_REPO/Kits/FidelityFX/framegeneration/fsr3/vk" && -d "$SDK_REPO/.git" ]]; then
+            echo "Adding Kits/FidelityFX/framegeneration to cached FidelityFX SDK checkout..."
+            git -C "$SDK_REPO" sparse-checkout add Kits/FidelityFX/framegeneration
         fi
         SDK_DIR="$SDK_REPO/Kits/FidelityFX"
     fi
