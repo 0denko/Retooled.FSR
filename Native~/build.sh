@@ -27,8 +27,8 @@ DXC_PATH=""
 COMPILER="${CXX:-}"
 
 FFX_SDK_TAG="v2.4.0"
-DXC_TAG="v1.10.2611"
-DXC_TARBALL_URL="https://github.com/microsoft/DirectXShaderCompiler/releases/download/${DXC_TAG}/linux_dxc_2026_11_25.x86_x64.tar.gz"
+DXC_TAG="v1.8.2505.1"
+DXC_TARBALL_URL="https://github.com/microsoft/DirectXShaderCompiler/releases/download/${DXC_TAG}/linux_dxc_2025_07_14.x86_64.tar.gz"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
