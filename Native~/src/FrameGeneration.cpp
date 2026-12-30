@@ -1,9 +1,15 @@
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define VK_USE_PLATFORM_WIN32_KHR
 #define VK_NO_PROTOTYPES
 #include <windows.h>
 #include <shellapi.h>
+#else
+#define VK_NO_PROTOTYPES
+#include <ctime>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -20,13 +26,21 @@
 #include <vector>
 
 #include "FrameData.h"
+#if defined(_WIN32)
 #include "FrameGenerationD3D12.h"
-#include "FrameGenerationProvider.h"
+#endif
 #include "IUnityGraphics.h"
 #include "IUnityGraphicsVulkan.h"
 #include "IUnityLog.h"
+#if !defined(_WIN32)
+#define __declspec(x)
+#endif
+#include "FrameGenerationProvider.h"
 #include "framegeneration/include/ffx_framegeneration.h"
 #include "framegeneration/include/vk/ffx_api_framegeneration_vk.h"
+#if !defined(_WIN32)
+#undef __declspec
+#endif
 
 namespace
 {
@@ -67,6 +81,8 @@ namespace
     VkPhysicalDevice physicalDevice;
     VkDevice fgDevice;
     uint32_t graphicsFamily = VK_QUEUE_FAMILY_IGNORED;
+    uint32_t presentFamily = VK_QUEUE_FAMILY_IGNORED;
+    uint32_t acquireFamily = VK_QUEUE_FAMILY_IGNORED;
     uint32_t presentQueueIndex;
     uint32_t acquireQueueIndex;
 
@@ -140,9 +156,15 @@ namespace
 
     int64_t Qpc()
     {
+#if defined(_WIN32)
         LARGE_INTEGER time{};
         QueryPerformanceCounter(&time);
         return time.QuadPart;
+#else
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
+#endif
     }
 
     void Trace(const char* event, VkSwapchainKHR swapchain = VK_NULL_HANDLE, uint64_t frame = 0,
@@ -171,6 +193,7 @@ namespace
     {
         // Unity creates the Vulkan device before the managed settings loader runs. Read the setting from the
         // installation that owns this executable, even when a launcher starts it with another working directory.
+#if defined(_WIN32)
         std::wstring executable(32768, L'\0');
         const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
         if (!length || length >= executable.size())
@@ -178,6 +201,13 @@ namespace
         executable.resize(length);
         const auto root = std::filesystem::path(executable).parent_path();
         std::ifstream settings(root / L"settings.cfg");
+#else
+        std::error_code ec;
+        const auto exePath = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (ec || exePath.empty())
+            return 0;
+        std::ifstream settings(exePath.parent_path() / "settings.cfg");
+#endif
         int selection = 0;
         int depth = 0;
         for (std::string line; std::getline(settings, line);)
@@ -211,6 +241,7 @@ namespace
 
     void ReadOptions()
     {
+#if defined(_WIN32)
         LARGE_INTEGER frequency{};
         QueryPerformanceFrequency(&frequency);
         qpcFrequency = frequency.QuadPart;
@@ -250,6 +281,40 @@ namespace
                 path = arg.substr(std::wcslen(L"-retooled-fg-trace="));
         }
         LocalFree(arguments);
+#else
+        qpcFrequency = 1000000000LL;
+
+        bool launchOverride = false;
+        constexpr bool explicitlyD3d12Compatible = false;
+        std::string path;
+        std::ifstream cmdline("/proc/self/cmdline", std::ios::binary);
+        std::vector<std::string> arguments;
+        for (std::string token; std::getline(cmdline, token, '\0');)
+            arguments.push_back(std::move(token));
+        for (size_t i = 1; i < arguments.size(); ++i)
+        {
+            const std::string& arg = arguments[i];
+            if (arg.starts_with("-retooled-fg="))
+            {
+                launchOverride = true;
+                if (arg == "-retooled-fg=on")
+                    mode = Mode::On;
+                else if (arg == "-retooled-fg=proxy")
+                    mode = Mode::Proxy;
+                else
+                    mode = Mode::Off;
+                presentCompatibilityProfile = mode != Mode::Off;
+            }
+            else if (arg == "-retooled-fg-trace")
+            {
+                path = "/tmp/Retooled.FrameGeneration-" + std::to_string(getpid()) + ".csv";
+            }
+            else if (arg.starts_with("-retooled-fg-trace="))
+            {
+                path = arg.substr(std::strlen("-retooled-fg-trace="));
+            }
+        }
+#endif
         startupSelection = launchOverride ? -1 : ReadSavedSelection();
         if (startupSelection == 1)
         {
@@ -259,7 +324,11 @@ namespace
         d3d12Requested = mode == Mode::On && explicitlyD3d12Compatible;
         if (!path.empty())
         {
+#if defined(_WIN32)
             traceFile = _wfopen(path.c_str(), L"w");
+#else
+            traceFile = std::fopen(path.c_str(), "w");
+#endif
             if (traceFile)
             {
                 std::fputs("qpc,qpc_frequency,event,swapchain,frame_id,value,result\n", traceFile);
@@ -391,24 +460,41 @@ namespace
     {
         auto queueProperties = FromInstance<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
             "vkGetPhysicalDeviceQueueFamilyProperties");
+#if defined(_WIN32)
         auto win32Present = FromInstance<PFN_vkGetPhysicalDeviceWin32PresentationSupportKHR>(
             "vkGetPhysicalDeviceWin32PresentationSupportKHR");
         if (!queueProperties || !win32Present)
             return false;
+#else
+        if (!queueProperties)
+            return false;
+#endif
 
         uint32_t familyCount = 0;
         queueProperties(physical, &familyCount, nullptr);
         std::vector<VkQueueFamilyProperties> families(familyCount);
         queueProperties(physical, &familyCount, families.data());
         constexpr auto graphicsCompute = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        bool hasGraphicsCompute = false;
+        bool hasSecondaryPair = false;
         for (uint32_t family = 0; family < familyCount; ++family)
         {
+            const bool isGfx = (families[family].queueFlags & graphicsCompute) == graphicsCompute;
+#if defined(_WIN32)
             // Unity's queue request isn't known yet, so assume it takes one queue and AMD needs two more.
-            if ((families[family].queueFlags & graphicsCompute) == graphicsCompute && families[family].queueCount >= 3
-                && win32Present(physical, family))
+            if (isGfx && families[family].queueCount >= 3 && win32Present(physical, family))
                 return true;
+#else
+            if (isGfx && families[family].queueCount >= 3)
+                return true;
+            if (isGfx)
+                hasGraphicsCompute = true;
+            else if ((families[family].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) != 0
+                && families[family].queueCount >= 2)
+                hasSecondaryPair = true;
+#endif
         }
-        return false;
+        return hasGraphicsCompute && hasSecondaryPair;
     }
 
     bool IsSdkIncompatiblePresentExtension(const char* name)
@@ -486,10 +572,15 @@ namespace
         availability = Availability::DeviceUnsupported;
         auto queueProperties = FromInstance<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
             "vkGetPhysicalDeviceQueueFamilyProperties");
+#if defined(_WIN32)
         auto win32Present = FromInstance<PFN_vkGetPhysicalDeviceWin32PresentationSupportKHR>(
             "vkGetPhysicalDeviceWin32PresentationSupportKHR");
         if (!queueProperties || !win32Present)
             return create(physical, info, allocator, output);
+#else
+        if (!queueProperties)
+            return create(physical, info, allocator, output);
+#endif
 
         for (uint32_t i = 0; i < info->enabledExtensionCount; ++i)
         {
@@ -516,29 +607,10 @@ namespace
         queueProperties(physical, &familyCount, families.data());
         std::vector<VkDeviceQueueCreateInfo> queues(info->pQueueCreateInfos,
             info->pQueueCreateInfos + info->queueCreateInfoCount);
-        for (auto& queue : queues)
-        {
-            const uint32_t family = queue.queueFamilyIndex;
-            if (family >= families.size() || queue.flags || queue.pNext || !win32Present(physical, family))
-                continue;
-
-            const auto& caps = families[family];
-            constexpr auto graphicsCompute = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-            if ((caps.queueFlags & graphicsCompute) != graphicsCompute || caps.queueCount < queue.queueCount + 2)
-                continue;
-
-            bool separateQueueGroup = false;
-            for (const auto& other : queues)
-                separateQueueGroup |= &other != &queue && other.queueFamilyIndex == family;
-            if (separateQueueGroup)
-                continue;
-
-            const uint32_t unityQueues = queue.queueCount;
-            std::vector<float> priorities(queue.pQueuePriorities, queue.pQueuePriorities + unityQueues);
-            priorities.resize(unityQueues + 2, 1.0f);
-            queue.queueCount = static_cast<uint32_t>(priorities.size());
-            queue.pQueuePriorities = priorities.data();
+        auto tryCreateDevice = [&](uint32_t gfxFamily, uint32_t presFamily, uint32_t acqFamily,
+            uint32_t presIdx, uint32_t acqIdx, uint32_t unityQueues) -> VkResult {
             VkDeviceCreateInfo patched = *info;
+            patched.queueCreateInfoCount = static_cast<uint32_t>(queues.size());
             patched.pQueueCreateInfos = queues.data();
             VkPhysicalDeviceFeatures legacy = info->pEnabledFeatures ? *info->pEnabledFeatures : VkPhysicalDeviceFeatures{};
 
@@ -572,16 +644,101 @@ namespace
             {
                 fgDevice = *output;
                 physicalDevice = physical;
-                graphicsFamily = family;
-                presentQueueIndex = unityQueues;
-                acquireQueueIndex = unityQueues + 1;
+                graphicsFamily = gfxFamily;
+                presentFamily = presFamily;
+                acquireFamily = acqFamily;
+                presentQueueIndex = presIdx;
+                acquireQueueIndex = acqIdx;
                 availability = Availability::Initializing;
-                Trace("device_queues", VK_NULL_HANDLE, 0, family, unityQueues);
-                return result;
+                Trace("device_queues", VK_NULL_HANDLE, 0, gfxFamily, unityQueues);
             }
-            Trace("device_fallback", VK_NULL_HANDLE, 0, family, result);
-            Log("[FrameGeneration] Vulkan could not reserve separate present/acquire queues", true);
-            return create(physical, info, allocator, output);
+            return result;
+        };
+
+        for (auto& queue : queues)
+        {
+            const uint32_t family = queue.queueFamilyIndex;
+#if defined(_WIN32)
+            if (family >= families.size() || queue.flags || queue.pNext || !win32Present(physical, family))
+                continue;
+#else
+            if (family >= families.size() || queue.flags || queue.pNext)
+                continue;
+#endif
+
+            const auto& caps = families[family];
+            constexpr auto graphicsCompute = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+            if ((caps.queueFlags & graphicsCompute) != graphicsCompute)
+                continue;
+
+            bool separateQueueGroup = false;
+            for (const auto& other : queues)
+                separateQueueGroup |= &other != &queue && other.queueFamilyIndex == family;
+            if (separateQueueGroup)
+                continue;
+
+            // Preferred path: reserve two extra queues in Unity's graphics queue family.
+            if (caps.queueCount >= queue.queueCount + 2)
+            {
+                const uint32_t unityQueues = queue.queueCount;
+                std::vector<float> priorities(queue.pQueuePriorities, queue.pQueuePriorities + unityQueues);
+                priorities.resize(unityQueues + 2, 1.0f);
+                queue.queueCount = static_cast<uint32_t>(priorities.size());
+                queue.pQueuePriorities = priorities.data();
+                const VkResult result = tryCreateDevice(family, family, family, unityQueues, unityQueues + 1, unityQueues);
+                if (result == VK_SUCCESS)
+                    return result;
+                Trace("device_fallback", VK_NULL_HANDLE, 0, family, result);
+                Log("[FrameGeneration] Vulkan could not reserve separate present/acquire queues", true);
+                return create(physical, info, allocator, output);
+            }
+
+#if !defined(_WIN32)
+            // Linux RADV (and other single-graphics-queue drivers) expose 1 graphics queue and multiple
+            // compute/transfer queues in a secondary family that supports presentation. Reserve 2 queues there.
+            for (uint32_t altFamily = 0; altFamily < families.size(); ++altFamily)
+            {
+                if (altFamily == family)
+                    continue;
+                const auto& altCaps = families[altFamily];
+                if ((altCaps.queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) == 0)
+                    continue;
+
+                auto it = std::find_if(queues.begin(), queues.end(),
+                    [altFamily](const VkDeviceQueueCreateInfo& q) { return q.queueFamilyIndex == altFamily; });
+                if (it != queues.end())
+                {
+                    if (it->flags || it->pNext || altCaps.queueCount < it->queueCount + 2)
+                        continue;
+                    const uint32_t unityQueues = queue.queueCount;
+                    const uint32_t existing = it->queueCount;
+                    std::vector<float> altPriorities(it->pQueuePriorities, it->pQueuePriorities + existing);
+                    altPriorities.resize(existing + 2, 1.0f);
+                    it->queueCount = static_cast<uint32_t>(altPriorities.size());
+                    it->pQueuePriorities = altPriorities.data();
+                    const VkResult result = tryCreateDevice(family, altFamily, altFamily, existing, existing + 1, unityQueues);
+                    if (result == VK_SUCCESS)
+                        return result;
+                    Trace("device_fallback", VK_NULL_HANDLE, 0, altFamily, result);
+                    return create(physical, info, allocator, output);
+                }
+                else if (altCaps.queueCount >= 2)
+                {
+                    const uint32_t unityQueues = queue.queueCount;
+                    const float altPriorities[2] = { 1.0f, 1.0f };
+                    VkDeviceQueueCreateInfo altInfo{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
+                    altInfo.queueFamilyIndex = altFamily;
+                    altInfo.queueCount = 2;
+                    altInfo.pQueuePriorities = altPriorities;
+                    queues.push_back(altInfo);
+                    const VkResult result = tryCreateDevice(family, altFamily, altFamily, 0, 1, unityQueues);
+                    if (result == VK_SUCCESS)
+                        return result;
+                    Trace("device_fallback", VK_NULL_HANDLE, 0, altFamily, result);
+                    return create(physical, info, allocator, output);
+                }
+            }
+#endif
         }
         Log("[FrameGeneration] no Unity graphics queue family has two free present/acquire queues", true);
         return create(physical, info, allocator, output);
@@ -810,8 +967,8 @@ namespace
 
         VkQueue present{};
         VkQueue acquire{};
-        getQueue(device, graphicsFamily, presentQueueIndex, &present);
-        getQueue(device, graphicsFamily, acquireQueueIndex, &acquire);
+        getQueue(device, presentFamily, presentQueueIndex, &present);
+        getQueue(device, acquireFamily, acquireQueueIndex, &acquire);
         if (!graphics || !present || !acquire || graphics == present || graphics == acquire || present == acquire)
             return {};
 
@@ -826,8 +983,8 @@ namespace
         swapchain.swapchain = &proxy.handle;
         swapchain.createInfo = createInfo;
         swapchain.gameQueue = { graphics, graphicsFamily, &SubmitFidelityFx };
-        swapchain.presentQueue = { present, graphicsFamily, nullptr };
-        swapchain.imageAcquireQueue = { acquire, graphicsFamily, nullptr };
+        swapchain.presentQueue = { present, presentFamily, nullptr };
+        swapchain.imageAcquireQueue = { acquire, acquireFamily, nullptr };
         swapchain.asyncComputeQueue = { VK_NULL_HANDLE, graphicsFamily, nullptr };
 
         VkSwapchainKHR transition{};
@@ -1311,7 +1468,11 @@ namespace
 
     bool CanCapture()
     {
-        return renderer == kUnityGfxRendererD3D12 ? d3d12::CanCapture() : canCapture.load();
+#if defined(_WIN32)
+        if (renderer == kUnityGfxRendererD3D12)
+            return d3d12::CanCapture();
+#endif
+        return canCapture.load();
     }
 
     void UNITY_INTERFACE_API OnPrepare(int eventId, void* data)
@@ -1327,10 +1488,14 @@ namespace
         }
         if (frame.id != id)
             return;
+#if defined(_WIN32)
         if (renderer == kUnityGfxRendererD3D12)
+        {
             d3d12::Prepare(frame);
-        else
-            Prepare(frame);
+            return;
+        }
+#endif
+        Prepare(frame);
     }
     ffxReturnCode_t Generate(ffxDispatchDescFrameGeneration* desc, void*)
     {
@@ -1572,6 +1737,7 @@ namespace
         return FromDevice<PFN_vkGetSwapchainStatusKHR>(device, "vkGetSwapchainStatusKHR")(device, handle);
     }
 
+#if defined(_WIN32)
     template <bool acquire>
     VKAPI_ATTR VkResult VKAPI_CALL FullScreen(VkDevice device, VkSwapchainKHR handle)
     {
@@ -1584,6 +1750,7 @@ namespace
         UnsupportedSwapchainOperation();
         return VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT;
     }
+#endif
 
     template <bool khr>
     VKAPI_ATTR VkResult VKAPI_CALL ReleaseImages(VkDevice device, const VkReleaseSwapchainImagesInfoKHR* info)
@@ -1707,8 +1874,10 @@ namespace
             RETOOLED_HOOK(vkSetHdrMetadataEXT, SetHdrMetadata);
             RETOOLED_HOOK(vkSetDebugUtilsObjectNameEXT, SetDebugName);
             RETOOLED_HOOK(vkGetSwapchainStatusKHR, SwapchainStatus);
+#if defined(_WIN32)
             RETOOLED_HOOK(vkAcquireFullScreenExclusiveModeEXT, FullScreen<true>);
             RETOOLED_HOOK(vkReleaseFullScreenExclusiveModeEXT, FullScreen<false>);
+#endif
             RETOOLED_HOOK(vkReleaseSwapchainImagesKHR, ReleaseImages<true>);
             RETOOLED_HOOK(vkReleaseSwapchainImagesEXT, ReleaseImages<false>);
             RETOOLED_HOOK(vkWaitForPresentKHR, WaitForPresentKHR);
@@ -1765,7 +1934,9 @@ namespace
         if (event == kUnityGfxDeviceEventShutdown)
         {
             graphicsReady = false;
+#if defined(_WIN32)
             d3d12::Shutdown();
+#endif
             renderer = kUnityGfxRendererNull;
         }
         if (event != kUnityGfxDeviceEventInitialize)
@@ -1773,11 +1944,13 @@ namespace
 
         const auto activeRenderer = unityGraphics->GetRenderer();
         renderer = activeRenderer;
+#if defined(_WIN32)
         if (activeRenderer == kUnityGfxRendererD3D12)
         {
             d3d12::Initialize();
             return;
         }
+#endif
         if (activeRenderer != kUnityGfxRendererVulkan || !vulkanIntercept)
             return;
 
@@ -1790,10 +1963,12 @@ namespace
         graphicsReady = true;
     }
 
+#if defined(_WIN32)
     void DxTrace(const char* event, const void* chain, uint64_t frame, uint64_t value, int64_t result)
     {
         Trace(event, reinterpret_cast<VkSwapchainKHR>(const_cast<void*>(chain)), frame, value, result);
     }
+#endif
 }
 
 extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API UnityPluginLoad(IUnityInterfaces* interfaces)
@@ -1807,14 +1982,23 @@ extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API UnityPluginLoad(IUnit
     if (!unityGraphics)
         return;
 
+#if defined(_WIN32)
     d3d12::Install(interfaces, d3d12Requested, qpcFrequency, &Log, &DxTrace);
+#endif
     if (!unityVulkan)
     {
         availability = Availability::DeviceUnsupported;
     }
     else
     {
-        if (mode != Mode::Off && !api.Load(L"amd_fidelityfx_framegeneration_vk.dll", L"amd_fidelityfx_loader_vk.dll"))
+#if defined(_WIN32)
+        const bool providerLoaded = mode == Mode::Off
+            || api.Load(L"amd_fidelityfx_framegeneration_vk.dll", L"amd_fidelityfx_loader_vk.dll");
+#else
+        const bool providerLoaded = mode == Mode::Off
+            || api.Load("amd_fidelityfx_framegeneration_vk.so", "amd_fidelityfx_loader_vk.so");
+#endif
+        if (!providerLoaded)
         {
             availability = Availability::ProviderUnavailable;
             Log("[FrameGeneration] could not load the packaged AMD Vulkan provider; using conventional presentation", true);
@@ -1834,15 +2018,19 @@ extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API UnityPluginLoad(IUnit
 
     unityGraphics->RegisterDeviceEventCallback(&GraphicsEvent);
     deviceCallbackRegistered = true;
+#if defined(_WIN32)
     if (d3d12Requested && unityGraphics->GetRenderer() == kUnityGfxRendererD3D12)
         GraphicsEvent(kUnityGfxDeviceEventInitialize);
+#endif
 }
 
 extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API UnityPluginUnload()
 {
     if (deviceCallbackRegistered)
         unityGraphics->UnregisterDeviceEventCallback(&GraphicsEvent);
+#if defined(_WIN32)
     d3d12::Uninstall();
+#endif
     if (traceFile)
     {
         Trace("shutdown");
@@ -1851,21 +2039,27 @@ extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API UnityPluginUnload()
         traceFile = nullptr;
     }
     if (api.module && !proxy.context)
-        FreeLibrary(api.module);
+        api.Unload();
 }
 
 extern "C" UNITY_INTERFACE_EXPORT int FgGetAbiVersion() { return AbiVersion; }
 extern "C" UNITY_INTERFACE_EXPORT int FgGetStartupSelection() { return startupSelection; }
 extern "C" UNITY_INTERFACE_EXPORT int FgGetAvailability()
 {
+#if defined(_WIN32)
     if (renderer == kUnityGfxRendererD3D12)
         return static_cast<int>(d3d12::Status());
+#endif
     return static_cast<int>(canCapture ? Availability::Ready : availability.load());
 }
 extern "C" UNITY_INTERFACE_EXPORT int FgCanCapture() { return CanCapture(); }
 extern "C" UNITY_INTERFACE_EXPORT UnityRenderingEventAndData FgGetPrepareCallback()
 {
-    return (renderer == kUnityGfxRendererD3D12 ? d3d12Requested : mode == Mode::On) ? &OnPrepare : nullptr;
+#if defined(_WIN32)
+    if (renderer == kUnityGfxRendererD3D12)
+        return d3d12Requested ? &OnPrepare : nullptr;
+#endif
+    return mode == Mode::On ? &OnPrepare : nullptr;
 }
 
 extern "C" UNITY_INTERFACE_EXPORT int FgQueueFrame(int version, int size, const FrameData* frame)

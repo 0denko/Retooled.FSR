@@ -4,7 +4,12 @@
 #include <cfloat>
 #include <cstring>
 #include <string>
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#include <filesystem>
+#endif
 
 #include "FrameData.h"
 #include "framegeneration/include/ffx_framegeneration.h"
@@ -13,13 +18,18 @@ namespace retooled::fg
 {
     struct Provider
     {
+#if defined(_WIN32)
         HMODULE module{};
+#else
+        void* module{};
+#endif
         PfnFfxCreateContext create{};
         PfnFfxDestroyContext destroy{};
         PfnFfxConfigure configure{};
         PfnFfxQuery query{};
         PfnFfxDispatch dispatch{};
 
+#if defined(_WIN32)
         bool Load(const wchar_t* effectName, const wchar_t* loaderName)
         {
             // Both DLLs come from the Player's plugin directory, independently of its working directory.
@@ -50,6 +60,62 @@ namespace retooled::fg
             dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(module, "ffxDispatch"));
             return create && destroy && configure && query && dispatch;
         }
+
+        void Unload()
+        {
+            if (module)
+            {
+                FreeLibrary(module);
+                module = nullptr;
+            }
+        }
+#else
+        bool Load(const char* effectName, const char* loaderName)
+        {
+            static int moduleAnchor;
+            Dl_info info{};
+            if (dladdr(&moduleAnchor, &info) == 0 || !info.dli_fname)
+                return false;
+
+            const auto folder = std::filesystem::path(info.dli_fname).parent_path();
+            const auto effectPath = folder / effectName;
+            const auto loaderPath = folder / loaderName;
+            std::error_code ec;
+            if (!std::filesystem::exists(effectPath, ec))
+                return false;
+
+            if (loaderName && loaderName[0] != '\0' && std::filesystem::exists(loaderPath, ec))
+            {
+                dlerror();
+                dlopen(effectPath.c_str(), RTLD_NOW | RTLD_GLOBAL);
+                dlerror();
+                module = dlopen(loaderPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+            }
+            else
+            {
+                dlerror();
+                module = dlopen(effectPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+            }
+            if (!module)
+                return false;
+
+            create = reinterpret_cast<PfnFfxCreateContext>(dlsym(module, "ffxCreateContext"));
+            destroy = reinterpret_cast<PfnFfxDestroyContext>(dlsym(module, "ffxDestroyContext"));
+            configure = reinterpret_cast<PfnFfxConfigure>(dlsym(module, "ffxConfigure"));
+            query = reinterpret_cast<PfnFfxQuery>(dlsym(module, "ffxQuery"));
+            dispatch = reinterpret_cast<PfnFfxDispatch>(dlsym(module, "ffxDispatch"));
+            return create && destroy && configure && query && dispatch;
+        }
+
+        void Unload()
+        {
+            if (module)
+            {
+                dlclose(module);
+                module = nullptr;
+            }
+        }
+#endif
 
         uint64_t Version(void* device, uint64_t createType, const char* wanted) const
         {
