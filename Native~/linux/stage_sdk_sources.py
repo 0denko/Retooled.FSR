@@ -205,6 +205,45 @@ def patch_fg_vk_sources(src_dir: Path, dst_dir: Path) -> None:
             "presenter->lastPresentResult.store(res);",
             "if (res != VK_TIMEOUT) presenter->lastPresentResult.store(res);",
         )
+        # Prevent cross-queue GPU wait deadlock with Vulkan overlay layers (MangoHud, Steam Overlay)
+        # on single-graphics-queue drivers (Mesa RADV, eComposeOnGameQueue): those layers submit HUD
+        # draws onto gameQueue from inside vkQueuePresentKHR on presentQueue, which deadlocks if
+        # gameQueue has a pending GPU wait on presentSemaphore / replacementBufferSemaphore.
+        old_gpu_present_wait = (
+            "    else if (presentInfo.compositionMode == FGSwapchainCompositionMode::eComposeOnGameQueue)\n"
+            "    {\n"
+            "        // when there is a copy on the present queue from the present thread, the interpolation output will be available when the present semaphore is signaled\n"
+            "        semaphoresToWait.add(presentInfo.presentSemaphore, interpolationOutputs[interpolationBufferIndex].availabilitySemaphoreValue);\n"
+            "    }"
+        )
+        if old_gpu_present_wait in text:
+            text = text.replace(
+                old_gpu_present_wait,
+                "    else if (presentInfo.compositionMode == FGSwapchainCompositionMode::eComposeOnGameQueue)\n"
+                "    {\n"
+                "        // Wait on the CPU instead of queueing a GPU wait on presentSemaphore onto gameQueue,\n"
+                "        // so overlay layers (MangoHud / Steam Overlay) can draw on gameQueue during vkQueuePresentKHR.\n"
+                "        const uint64_t availVal = interpolationOutputs[interpolationBufferIndex].availabilitySemaphoreValue;\n"
+                "        if (availVal > 0)\n"
+                "        {\n"
+                "            waitForSemaphoreValue(presentInfo.device, presentInfo.presentSemaphore, availVal, 2000000000ULL, presentInfo.waitCallback);\n"
+                "        }\n"
+                "    }",
+                1,
+            )
+        old_acquire_wait = (
+            "    toWait.add(presentInfo.replacementBufferSemaphore, replacementSwapBuffers[*pImageIndex].availabilitySemaphoreValue);"
+        )
+        if old_acquire_wait in text:
+            text = text.replace(
+                old_acquire_wait,
+                "    const uint64_t replAvail = replacementSwapBuffers[*pImageIndex].availabilitySemaphoreValue;\n"
+                "    if (replAvail > 0)\n"
+                "    {\n"
+                "        waitForSemaphoreValue(presentInfo.device, presentInfo.replacementBufferSemaphore, replAvail, 2000000000ULL, presentInfo.waitCallback);\n"
+                "    }",
+                1,
+            )
         old_wait_presents = (
             "    bool waitRes = waitForSemaphoreValue(presentInfo.device, presentInfo.gameSemaphore, gameSemaphoreValue, UINT64_MAX, presentInfo.waitCallback);\n"
             "    waitRes &= waitForSemaphoreValue(presentInfo.device, presentInfo.interpolationSemaphore, interpolationSemaphoreValue, UINT64_MAX, presentInfo.waitCallback);\n"
