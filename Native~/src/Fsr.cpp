@@ -184,22 +184,31 @@ namespace
         std::filesystem::path loaderPath = directory / "amd_fidelityfx_loader_vk.so";
 
         void* module = nullptr;
+        bool attempted = false;
         std::error_code ec;
         if (std::filesystem::exists(loaderPath, ec))
         {
+            dlerror();
+            attempted = true;
             if (std::filesystem::exists(upscalerPath, ec))
                 dlopen(upscalerPath.c_str(), RTLD_NOW | RTLD_GLOBAL);
+            dlerror();
             module = dlopen(loaderPath.c_str(), RTLD_NOW | RTLD_LOCAL);
         }
         else if (std::filesystem::exists(upscalerPath, ec))
         {
+            dlerror();
+            attempted = true;
             module = dlopen(upscalerPath.c_str(), RTLD_NOW | RTLD_LOCAL);
         }
 
         if (module == nullptr)
         {
-            if (const char* error = dlerror())
-                fsr::LogError(error);
+            if (attempted)
+            {
+                if (const char* error = dlerror())
+                    fsr::LogError(error);
+            }
             return;
         }
 
