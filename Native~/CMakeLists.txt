@@ -26,6 +26,7 @@ if(WIN32)
     target_compile_definitions(FsrCore PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 elseif(UNIX AND NOT APPLE)
     set_target_properties(FsrCore PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
+    target_compile_options(FsrCore PRIVATE -ffunction-sections -fdata-sections)
     target_link_libraries(FsrCore PUBLIC ${CMAKE_DL_LIBS} pthread)
 endif()
 
@@ -38,8 +39,10 @@ if(WIN32)
 elseif(UNIX AND NOT APPLE)
     # Unity's Linux player expects no 'lib' prefix, does not load libstdc++, and requires clean symbol visibility.
     set_target_properties(RetooledFSR PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
+    target_compile_options(RetooledFSR PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(RetooledFSR PRIVATE
         -static-libstdc++
+        -Wl,--gc-sections
         -Wl,--exclude-libs,ALL
         -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/linux/plugin.version
         -Wl,-z,defs
@@ -131,6 +134,8 @@ elseif(UNIX AND NOT APPLE)
         )
         target_compile_options(AmdFidelityFxUpscalerVk PRIVATE
             -include "${CMAKE_CURRENT_SOURCE_DIR}/linux/ffx_linux_compat.h"
+            -ffunction-sections
+            -fdata-sections
             -Wno-deprecated-declarations
             -Wno-switch
             -Wno-unused-variable
@@ -146,6 +151,7 @@ elseif(UNIX AND NOT APPLE)
         target_link_libraries(AmdFidelityFxUpscalerVk PRIVATE ${CMAKE_DL_LIBS} m pthread)
         target_link_options(AmdFidelityFxUpscalerVk PRIVATE
             -static-libstdc++
+            -Wl,--gc-sections
             -Wl,--exclude-libs,ALL
             -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/linux/upscaler.version
             -Wl,-z,defs

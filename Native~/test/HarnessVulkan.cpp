@@ -151,9 +151,9 @@ namespace
             return reinterpret_cast<Fn>(getDeviceProcAddr(device, name));
         }
 
-        bool Init()
+        bool Init(bool minimalVk11 = false)
         {
-            loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+            loader = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
             if (!loader)
             {
                 std::printf("dlopen libvulkan.so.1 failed: %s\n", dlerror());
@@ -170,7 +170,7 @@ namespace
 
             VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
             app.pApplicationName = "FsrHarness";
-            app.apiVersion = VK_API_VERSION_1_3;
+            app.apiVersion = minimalVk11 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_3;
 
             VkInstanceCreateInfo instInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
             instInfo.pApplicationInfo = &app;
@@ -220,10 +220,11 @@ namespace
                 }
             }
 
-            std::printf("Vulkan device: %s (API %u.%u.%u)\n", chosenProps.deviceName,
+            std::printf("Vulkan device: %s (API %u.%u.%u, requested %s)\n", chosenProps.deviceName,
                 VK_API_VERSION_MAJOR(chosenProps.apiVersion),
                 VK_API_VERSION_MINOR(chosenProps.apiVersion),
-                VK_API_VERSION_PATCH(chosenProps.apiVersion));
+                VK_API_VERSION_PATCH(chosenProps.apiVersion),
+                minimalVk11 ? "1.1 minimal" : "1.3 full");
 
             getMemProps(physicalDevice, &memoryProps);
 
@@ -265,7 +266,7 @@ namespace
             VkDeviceCreateInfo devInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
             devInfo.queueCreateInfoCount = 1;
             devInfo.pQueueCreateInfos = &queueInfo;
-            if (getFeatures2 && chosenProps.apiVersion >= VK_API_VERSION_1_2)
+            if (!minimalVk11 && getFeatures2 && chosenProps.apiVersion >= VK_API_VERSION_1_2)
             {
                 supported.pNext = &f16i8;
                 if (chosenProps.apiVersion >= VK_API_VERSION_1_3)
@@ -281,6 +282,9 @@ namespace
                     enableSubSize.computeFullSubgroups = subSize.computeFullSubgroups;
                     enableF16i8.pNext = &enableSubSize;
                 }
+                std::printf("optional features: float16=%u int8=%u subgroupSizeControl=%u computeFullSubgroups=%u\n",
+                    enableF16i8.shaderFloat16, enableF16i8.shaderInt8,
+                    enableSubSize.subgroupSizeControl, enableSubSize.computeFullSubgroups);
             }
             if (!CheckVk("vkCreateDevice", createDevice(physicalDevice, &devInfo, nullptr, &device)))
                 return false;
@@ -691,6 +695,202 @@ namespace
         return destroyed && written && info.version[0] != '\0' && info.videoMemory > 0;
     }
 
+    bool RunDrs(const VulkanContext& vk)
+    {
+        std::printf("\n--- dynamic resolution scaling (1280x720 -> 853x480 -> 640x360 -> 1280x720) ---\n");
+        const uint32_t maxW = OutputWidth;
+        const uint32_t maxH = OutputHeight;
+        Image color, depth, motion, output;
+        StagingBuffer upload, zeroUpload, readback;
+        auto cleanup = [&]() {
+            readback.Destroy(vk);
+            zeroUpload.Destroy(vk);
+            upload.Destroy(vk);
+            output.Destroy(vk);
+            motion.Destroy(vk);
+            depth.Destroy(vk);
+            color.Destroy(vk);
+        };
+
+        const VkImageUsageFlags inputUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        const VkImageUsageFlags outputUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (!color.Create(vk, VK_FORMAT_R8G8B8A8_UNORM, maxW, maxH, inputUsage)
+            || !depth.Create(vk, VK_FORMAT_R32_SFLOAT, maxW, maxH, inputUsage)
+            || !motion.Create(vk, VK_FORMAT_R16G16_SFLOAT, maxW, maxH, inputUsage)
+            || !output.Create(vk, VK_FORMAT_R8G8B8A8_UNORM, maxW, maxH, outputUsage))
+        {
+            cleanup();
+            return false;
+        }
+
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(maxW) * maxH * 4;
+        if (!upload.Create(vk, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+            || !zeroUpload.Create(vk, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+            || !readback.Create(vk, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT))
+        {
+            cleanup();
+            return false;
+        }
+
+        std::vector<uint32_t> pattern = Pattern(maxW, maxH);
+        void* mapped = nullptr;
+        if (!CheckVk("map upload", vk.vkMapMemory(vk.device, upload.memory, 0, bytes, 0, &mapped)))
+        {
+            cleanup();
+            return false;
+        }
+        std::memcpy(mapped, pattern.data(), bytes);
+        vk.vkUnmapMemory(vk.device, upload.memory);
+
+        if (!CheckVk("map zeroUpload", vk.vkMapMemory(vk.device, zeroUpload.memory, 0, bytes, 0, &mapped)))
+        {
+            cleanup();
+            return false;
+        }
+        std::memset(mapped, 0, bytes);
+        vk.vkUnmapMemory(vk.device, zeroUpload.memory);
+
+        if (!vk.Begin())
+        {
+            cleanup();
+            return false;
+        }
+        vk.Transition(color.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vk.Transition(depth.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vk.Transition(motion.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+        VkBufferImageCopy copyRegion{};
+        copyRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copyRegion.imageExtent = {maxW, maxH, 1};
+        vk.vkCmdCopyBufferToImage(vk.commandBuffer, upload.handle, color.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
+        vk.vkCmdCopyBufferToImage(vk.commandBuffer, zeroUpload.handle, depth.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
+        vk.vkCmdCopyBufferToImage(vk.commandBuffer, zeroUpload.handle, motion.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
+
+        vk.Transition(color.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vk.Transition(depth.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vk.Transition(motion.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vk.Transition(output.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+            0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        if (!vk.SubmitAndWait())
+        {
+            cleanup();
+            return false;
+        }
+
+        fsr::VulkanDevice fsrDevice{vk.physicalDevice, vk.device, reinterpret_cast<void*>(vk.getDeviceProcAddr)};
+        fsr::SetLog(Log);
+
+        fsr::Options options{maxW, maxH, maxW, maxH, ContextFlags};
+        void* upscaler = nullptr;
+        if (!CheckFsr("create", fsr::Create(&fsrDevice, fsr::GraphicsApi::Vulkan, options, &upscaler)))
+        {
+            cleanup();
+            return false;
+        }
+
+        const fsr::VulkanImage images[4] = {
+            color.Describe(),
+            depth.Describe(),
+            motion.Describe(),
+            output.Describe(),
+        };
+
+        const uint32_t sizes[][2] = {{1280, 720}, {853, 480}, {640, 360}, {1280, 720}};
+        for (uint32_t i = 0; i < 16; ++i)
+        {
+            const uint32_t rw = sizes[i / 4][0];
+            const uint32_t rh = sizes[i / 4][1];
+            fsr::Frame frame{};
+            frame.renderWidth = rw;
+            frame.renderHeight = rh;
+            frame.outputWidth = maxW;
+            frame.outputHeight = maxH;
+            frame.jitterX = Halton((i % 8) + 1, 2) - 0.5f;
+            frame.jitterY = Halton((i % 8) + 1, 3) - 0.5f;
+            frame.motionScaleX = 1.0f;
+            frame.motionScaleY = 1.0f;
+            frame.cameraNear = 0.1f;
+            frame.cameraFar = FLT_MAX;
+            frame.cameraFovY = 1.0f;
+            frame.frameTime = 16.6f;
+            frame.flags = FrameFlags;
+            frame.reset = i == 0 ? 1u : 0u;
+
+            if (!vk.Begin())
+            {
+                fsr::Destroy(upscaler);
+                cleanup();
+                return false;
+            }
+            int32_t evaluated = fsr::Evaluate(upscaler, frame, vk.commandBuffer, images);
+            if (evaluated != fsr::Ok || !vk.SubmitAndWait())
+            {
+                std::printf("DRS frame %u (%ux%u): evaluate %d\n", i, rw, rh, evaluated);
+                fsr::Destroy(upscaler);
+                cleanup();
+                return false;
+            }
+        }
+
+        if (!vk.Begin())
+        {
+            fsr::Destroy(upscaler);
+            cleanup();
+            return false;
+        }
+        vk.Transition(output.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy readRegion{};
+        readRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        readRegion.imageExtent = {maxW, maxH, 1};
+        vk.vkCmdCopyImageToBuffer(vk.commandBuffer, output.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.handle, 1, &readRegion);
+
+        bool written = false;
+        if (vk.SubmitAndWait()
+            && CheckVk("map readback", vk.vkMapMemory(vk.device, readback.memory, 0, bytes, 0, &mapped)))
+        {
+            written = CheckOutput(static_cast<const uint8_t*>(mapped), maxW, maxH);
+            vk.vkUnmapMemory(vk.device, readback.memory);
+        }
+
+        bool destroyed = CheckFsr("destroy", fsr::Destroy(upscaler));
+        cleanup();
+        return destroyed && written;
+    }
+
+    bool RunStress(const VulkanContext& vk, uint32_t iterations)
+    {
+        std::printf("\n--- context lifecycle stress (%u create/destroy cycles) ---\n", iterations);
+        fsr::VulkanDevice fsrDevice{vk.physicalDevice, vk.device, reinterpret_cast<void*>(vk.getDeviceProcAddr)};
+        fsr::SetLog(Log);
+
+        uint64_t firstMem = 0;
+        for (uint32_t i = 0; i < iterations; ++i)
+        {
+            const uint32_t rw = (i % 2 == 0) ? 853u : 640u;
+            const uint32_t rh = (i % 2 == 0) ? 480u : 360u;
+            fsr::Options options{rw, rh, OutputWidth, OutputHeight, ContextFlags};
+            void* upscaler = nullptr;
+            if (!CheckFsr("stress create", fsr::Create(&fsrDevice, fsr::GraphicsApi::Vulkan, options, &upscaler)))
+                return false;
+            fsr::Info info = fsr::Describe(upscaler);
+            if (i == 0)
+                firstMem = info.videoMemory;
+            if (!CheckFsr("stress destroy", fsr::Destroy(upscaler)))
+                return false;
+        }
+        std::printf("completed %u create/destroy cycles cleanly (initial video memory: %.1f MB)\n",
+            iterations, static_cast<double>(firstMem) / (1024.0 * 1024.0));
+        return firstMem > 0;
+    }
+
     bool RunMissingLibrary(const VulkanContext& vk)
     {
         std::printf("\n--- missing library check ---\n");
@@ -712,8 +912,9 @@ int main(int argc, char** argv)
     const char* mode = argc > 1 ? argv[1] : "all";
     uint32_t frames = argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 16;
 
+    const bool minimalOnly = std::strcmp(mode, "vk11") == 0;
     VulkanContext vk;
-    if (!vk.Init())
+    if (!vk.Init(minimalOnly))
     {
         std::printf("FAILED\n");
         return 1;
@@ -732,10 +933,31 @@ int main(int argc, char** argv)
     {
         passed = RunCase(vk, "quality upscale (1/1.5x)", 853, 480, OutputWidth, OutputHeight, frames);
     }
+    else if (std::strcmp(mode, "drs") == 0)
+    {
+        passed = RunDrs(vk);
+    }
+    else if (std::strcmp(mode, "stress") == 0)
+    {
+        passed = RunStress(vk, 10);
+    }
+    else if (minimalOnly)
+    {
+        passed = RunCase(vk, "vk1.1 minimal upscale (1/1.5x)", 853, 480, OutputWidth, OutputHeight, 4);
+    }
     else
     {
         passed = RunCase(vk, "native AA", OutputWidth, OutputHeight, OutputWidth, OutputHeight, frames)
-            && RunCase(vk, "quality upscale (1/1.5x)", 853, 480, OutputWidth, OutputHeight, frames);
+            && RunCase(vk, "quality upscale (1/1.5x)", 853, 480, OutputWidth, OutputHeight, frames)
+            && RunDrs(vk)
+            && RunStress(vk, 10);
+
+        if (passed)
+        {
+            VulkanContext vk11;
+            passed = vk11.Init(true)
+                && RunCase(vk11, "vk1.1 minimal upscale (1/1.5x)", 853, 480, OutputWidth, OutputHeight, 4);
+        }
     }
 
     std::printf(passed ? "\nPASSED\n" : "\nFAILED\n");

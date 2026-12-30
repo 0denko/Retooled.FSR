@@ -69,7 +69,13 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install build tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang mesa-vulkan-drivers
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang mesa-vulkan-drivers spirv-tools
+
+      - name: Cache FidelityFX SDK and Linux DXC
+        uses: actions/cache@v4
+        with:
+          path: Native~/build/deps
+          key: linux-fsr-deps-ffx-v2.4.0-dxc-v1.8.2505.1
 
       - name: Get the Vulkan headers
         run: git clone --quiet --depth 1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/vulkan-headers"

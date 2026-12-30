@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -170,6 +171,7 @@ def reflect_spirv(spv_bytes: bytes) -> dict:
 
 def compile_one(
     dxc: Path,
+    spirv_opt: Path | None,
     shader_path: Path,
     include_dirs: list[Path],
     option_values: tuple[int, ...],
@@ -219,9 +221,23 @@ def compile_one(
     if res.returncode != 0:
         raise RuntimeError(f"dxc failed for {shader_path.name} ({key_str}):\n{res.stderr}\n{res.stdout}")
 
-    data = out_spv.read_bytes()
+    raw_data = out_spv.read_bytes()
+    refl = reflect_spirv(raw_data)
+
+    data = raw_data
+    if spirv_opt is not None:
+        opt_spv = tmp_dir / f"{shader_path.stem}_{key_str}.opt.spv"
+        opt_res = subprocess.run(
+            [str(spirv_opt), "-Os", "--strip-debug", str(out_spv), "-o", str(opt_spv)],
+            capture_output=True,
+            text=True,
+        )
+        if opt_res.returncode == 0 and opt_spv.is_file():
+            data = opt_spv.read_bytes()
+        opt_spv.unlink(missing_ok=True)
+
     out_spv.unlink(missing_ok=True)
-    return data, reflect_spirv(data)
+    return data, refl
 
 
 def format_bytes_array(data: bytes) -> str:
@@ -392,6 +408,7 @@ def write_alias_header(out_dir: Path, base_name: str, alias_suffix: str, target_
 
 def build_variant(
     dxc: Path,
+    spirv_opt: Path | None,
     shader_path: Path,
     include_dirs: list[Path],
     relevant_bits: tuple[int, ...],
@@ -407,7 +424,7 @@ def build_variant(
         for bit_pos, opt_idx in enumerate(relevant_bits):
             values[opt_idx] = (mask >> bit_pos) & 1
         futures[mask] = executor.submit(
-            compile_one, dxc, shader_path, include_dirs, tuple(values), is_16bit, tmp_dir
+            compile_one, dxc, spirv_opt, shader_path, include_dirs, tuple(values), is_16bit, tmp_dir
         )
 
     unique_blobs: list[tuple[bytes, dict]] = []
@@ -439,9 +456,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Compile MIT FSR 3.1.6 HLSL shaders to SPIR-V headers")
     parser.add_argument("--sdk-dir", required=True, type=Path, help="Path to Kits/FidelityFX directory")
     parser.add_argument("--dxc", required=True, type=Path, help="Path to Linux dxc binary")
+    parser.add_argument("--spirv-opt", type=Path, default=None, help="Optional path to spirv-opt for -Os --strip-debug")
     parser.add_argument("--out-dir", required=True, type=Path, help="Output directory for generated headers")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="Parallel dxc jobs")
     args = parser.parse_args()
+
+    spirv_opt = args.spirv_opt
+    if spirv_opt is None:
+        found = shutil.which("spirv-opt")
+        if found:
+            spirv_opt = Path(found)
 
     sdk_dir = args.sdk_dir.resolve()
     shaders_dir = sdk_dir / "upscalers" / "fsr3" / "internal" / "shaders"
@@ -463,7 +487,7 @@ def main() -> int:
                     raise FileNotFoundError(f"Missing FSR 3.1.6 shader: {shader_path}")
 
                 blobs32, indir32 = build_variant(
-                    args.dxc, shader_path, include_dirs, relevant_bits, False, executor, tmp_dir
+                    args.dxc, spirv_opt, shader_path, include_dirs, relevant_bits, False, executor, tmp_dir
                 )
                 write_primary_header(args.out_dir, base_name, "", blobs32, indir32)
                 write_alias_header(args.out_dir, base_name, "_wave64", "")
@@ -472,7 +496,7 @@ def main() -> int:
 
                 if has_16bit:
                     blobs16, indir16 = build_variant(
-                        args.dxc, shader_path, include_dirs, relevant_bits, True, executor, tmp_dir
+                        args.dxc, spirv_opt, shader_path, include_dirs, relevant_bits, True, executor, tmp_dir
                     )
                     write_primary_header(args.out_dir, base_name, "_16bit", blobs16, indir16)
                     write_alias_header(args.out_dir, base_name, "_wave64_16bit", "_16bit")
@@ -482,9 +506,10 @@ def main() -> int:
                     write_alias_header(args.out_dir, base_name, "_16bit", "")
                     write_alias_header(args.out_dir, base_name, "_wave64_16bit", "")
 
+    opt_note = f" (optimized with {spirv_opt.name})" if spirv_opt else ""
     print(
         f"Generated FSR 3.1.6 SPIR-V headers in {args.out_dir}: "
-        f"{total_unique} unique blobs, {total_bytes / 1024.0:.1f} KiB total"
+        f"{total_unique} unique blobs, {total_bytes / 1024.0:.1f} KiB total{opt_note}"
     )
     return 0
 
