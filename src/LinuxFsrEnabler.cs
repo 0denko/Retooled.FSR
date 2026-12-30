@@ -313,6 +313,7 @@ namespace LinuxFsrEnabler
             }
 
             Debug.Log($"{Tag} Harmony patching complete: {patchedCount} method(s) patched.");
+            FrameGenBridge.Install(harmony, gameAsm);
         }
 
         private void TriggerFsrVersionQuery()
