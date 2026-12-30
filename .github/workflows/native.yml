@@ -75,13 +75,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Native~/build/deps
-          key: linux-fsr-deps-ffx-v2.4.0-dxc-v1.8.2505.1
+          key: linux-fsr-deps-v2-ffx-v2.4.0-dxc-v1.8.2505.1
 
       - name: Get the Vulkan headers
         run: git clone --quiet --depth 1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/vulkan-headers"
 
-      # Build Retooled.FSR.Native.so + MIT FSR 3.1.6 amd_fidelityfx_upscaler_vk.so and run the headless
-      # Vulkan harness on Mesa Lavapipe to verify end-to-end upscaling and missing-library handling.
+      # Build Retooled.FSR.Native.so, Retooled.FrameGeneration.Native.so, and MIT FSR 3.1.6 upscaler +
+      # frame generation providers, then run both headless Vulkan harnesses on Mesa Lavapipe.
       - name: Build and test
         run: Native~/build.sh --test --vulkan-include "$RUNNER_TEMP/vulkan-headers/include"
 
@@ -91,6 +91,8 @@ jobs:
           path: |
             Plugins/x86_64/Retooled.FSR.Native.so
             Plugins/x86_64/amd_fidelityfx_upscaler_vk.so
+            Plugins/x86_64/Retooled.FrameGeneration.Native.so
+            Plugins/x86_64/amd_fidelityfx_framegeneration_vk.so
           retention-days: 7
 
   commit:

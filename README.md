@@ -32,7 +32,9 @@ it allocates none of FSR's resources.
   - Bundled Linux builds provide FSR 3.1.6 only (AMD does not ship signed Linux FSR 4 binaries; GCN/Vega GPUs also lack
     the cooperative-matrix/FP8 features FSR 4 requires). Replacing `amd_fidelityfx_upscaler_vk.so` with a compatible
     Linux `ffx_api` provider `.so` on a capable GPU uses the same version-query and device-feature hook automatically.
-  - Frame generation (`Retooled.FrameGeneration.Native`) is Windows-only for now.
+  - Frame generation (`Retooled.FrameGeneration.Native.so` + `amd_fidelityfx_framegeneration_vk.so`) supports Linux x64
+    Vulkan players (requiring Vulkan 1.2 timeline semaphores and two spare present/acquire queues in either the
+    graphics queue family or a secondary compute/transfer queue family).
 
 On anything else a context fails, and `context.Status` says why.
 
@@ -98,11 +100,13 @@ pass them yet.
 
 ## Frame generation
 
-`Retooled.FrameGeneration.Native.dll` adds AMD FSR frame generation 3.1.6 to Windows x64 players on Direct3D 12 and
-Vulkan. It inserts one interpolated frame between two rendered frames, through AMD's frame-generation swapchain in its
-compatibility mode: the game captures its 3D image before the UI, and AMD's swapchain keeps the UI of the presented
-frame. AMD's effects, `amd_fidelityfx_framegeneration_dx12.dll` and `amd_fidelityfx_framegeneration_vk.dll`, come from
-the SDK's `signedbin` folder like the other AMD DLLs.
+`Retooled.FrameGeneration.Native.dll` (Windows x64 Direct3D 12 and Vulkan) and `Retooled.FrameGeneration.Native.so`
+(Linux x64 Vulkan) add AMD FSR frame generation 3.1.6. It inserts one interpolated frame between two rendered frames,
+through AMD's frame-generation swapchain in its compatibility mode: the game captures its 3D image before the UI, and
+AMD's swapchain keeps the UI of the presented frame. On Windows, AMD's `amd_fidelityfx_framegeneration_dx12.dll` and
+`amd_fidelityfx_framegeneration_vk.dll` come from the SDK's `signedbin` folder like the other AMD DLLs. On Linux Vulkan,
+`amd_fidelityfx_framegeneration_vk.so` is built from AMD's MIT-licensed FidelityFX SDK 2.4.0 source (providing both
+frame generation `3.1.6` and swapchain replacement `3.1.7`).
 
 - The swapchain has to be replaced as Unity creates it, so the plugin loads at startup and reads its setting before any
   managed code runs: `FRAME_GENERATION_MODE = 1` at the top level of `settings.cfg` next to the player executable.
@@ -111,8 +115,10 @@ the SDK's `signedbin` folder like the other AMD DLLs.
   interpolation. A changed setting takes effect at the next start.
 - With frame generation on, a Vulkan device that can host AMD's swapchain doesn't offer Unity the present ID, present
   wait or present timing extensions, because AMD's swapchain can't pass them on.
-- The plugin asks AMD's loader for frame generation 3.1.6 and the swapchain 3.1.7 by name. With AMD DLLs from an SDK
-  that doesn't provide those versions, the game presents conventionally and logs which provider is missing.
+- On Linux Vulkan drivers that expose only one graphics queue (such as Mesa RADV), the plugin falls back to reserving
+  the separate present and acquire queues from a secondary compute/transfer queue family.
+- The plugin asks AMD's loader (or on Linux, `amd_fidelityfx_framegeneration_vk.so`) for frame generation 3.1.6 and the
+  swapchain 3.1.7 by name. If a provider is missing, the game presents conventionally and logs which provider is missing.
 - The editor doesn't load the plugin.
 - The game calls the plugin's C exports (`FgGetAbiVersion`, `FgGetStartupSelection`, `FgGetAvailability`,
   `FgCanCapture`, `FgQueueFrame`, `FgGetPrepareCallback`, `FgTrackRealFrame`) and passes each frame's color, depth, motion vectors and
@@ -157,20 +163,25 @@ once on Direct3D 12, and once on Direct3D 11 through the second device.
 ### Linux
 
 Needs CMake, Ninja, `clang++` (or `g++`), Python 3 and Vulkan headers (`libvulkan-dev` or a `Vulkan-Headers` checkout
-passed via `--vulkan-include`).
+passed via `--vulkan-include`). Installing `spirv-tools` (`spirv-opt`) is recommended to reduce embedded SPIR-V size.
 
 ```bash
 Native~/build.sh --test
 ```
 
-The script downloads the MIT-licensed FSR 3.1.6 sources from AMD FidelityFX SDK `v2.4.0` and Microsoft's Linux `dxc`
-shader compiler into `Native~/build/deps/` (unless `--sdk-dir` / `--dxc` are provided), compiles the FSR 3.1.6 HLSL
-shaders to SPIR-V, builds `Retooled.FSR.Native.so`, `amd_fidelityfx_upscaler_vk.so` and `FsrHarness`, and copies both
-`.so` files into `Plugins/x86_64`. Both shared libraries link `libstdc++` statically with hidden visibility so they add
-no runtime dependencies beyond Unity's Linux player baseline (`libc`, `libm`, `libgcc_s`).
+The script downloads the MIT-licensed FSR 3.1.6 upscaler and frame generation sources from AMD FidelityFX SDK `v2.4.0`
+and Microsoft's Linux `dxc` shader compiler into `Native~/build/deps/` (unless `--sdk-dir` / `--dxc` are provided),
+compiles the HLSL shaders to SPIR-V, builds `Retooled.FSR.Native.so`, `Retooled.FrameGeneration.Native.so`,
+`amd_fidelityfx_upscaler_vk.so`, `amd_fidelityfx_framegeneration_vk.so`, `FsrHarness` and `FrameGenHarness`, and copies
+the `.so` files into `Plugins/x86_64`. All shared libraries link `libstdc++` statically with hidden visibility so they
+add no runtime dependencies beyond Unity's Linux player baseline (`libc`, `libm`, `libgcc_s`).
 
-`--test` runs the headless Vulkan `FsrHarness` (`native AA`, `quality upscale (1/1.5x)`, and missing-library error
-handling) on the system's Vulkan device (including Mesa Lavapipe on headless machines).
+`--test` runs both headless Vulkan harnesses on the system's Vulkan device (including Mesa Lavapipe on headless
+machines):
+- `FsrHarness`: native AA, quality upscale (`1/1.5x`), dynamic resolution scaling, 10× lifecycle stress, Vulkan 1.1
+  minimal device, and missing-library error handling.
+- `FrameGenHarness`: `Retooled.FrameGeneration.Native.so` ABI check, `amd_fidelityfx_framegeneration_vk.so` version
+  enumeration (`3.1.6` / `3.1.7`), and end-to-end optical flow + frame interpolation dispatch.
 
 ## Licenses
 
@@ -179,6 +190,7 @@ handling) on the system's Vulkan device (including Mesa Lavapipe on headless mac
   folder. On Windows, AMD requires applications to call the FSR API through its signed DLLs (including for FSR 4 and
   driver-provided upgrades).
 - On Linux, AMD does not distribute pre-built `.so` binaries in FidelityFX SDK 2.4.0. `amd_fidelityfx_upscaler_vk.so`
-  is compiled from the MIT-licensed FSR 3.1.6 upscaler, FFX API and Vulkan backend sources in FidelityFX SDK 2.4.0.
-  Those sources and the headers in `Native~/fidelityfx` are under the MIT license in `Native~/fidelityfx/license.md`.
+  and `amd_fidelityfx_framegeneration_vk.so` are compiled from the MIT-licensed FSR 3.1.6 upscaler, frame generation,
+  swapchain, FFX API and Vulkan backend sources in FidelityFX SDK 2.4.0. Those sources and the headers in
+  `Native~/fidelityfx` are under the MIT license in `Native~/fidelityfx/license.md`.
 - The headers in `Native~/unity` are Unity's, under the Unity Companion License in `Native~/unity/LICENSE.md`.
